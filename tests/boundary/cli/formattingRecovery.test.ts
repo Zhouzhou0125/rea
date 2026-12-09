@@ -3,6 +3,7 @@ import { createCommandCli } from "../../support/cli/commandCli.js";
 import {
   captureOutput,
   captureResultOutput,
+  failingDestination,
 } from "../../support/cli/capturedOutput.js";
 import { Writable } from "node:stream";
 
@@ -88,16 +89,12 @@ it.each([
 ] as const)(
   "retains the committed receipt when $format cannot encode output (token window: $window)",
   async ({ format, value, window }) => {
-    const { destination, text: readOutput } = captureOutput();
     const receipt = { path: "/authored/retained.json", bytes: 123 };
-    const output = createCliResultOutput(
-      parseCliOutputArguments([
-        "--format",
-        format,
-        ...(window ? ["--token-limit", "1000"] : []),
-      ]),
-      destination,
-    );
+    const { output, text: readOutput } = captureResultOutput([
+      "--format",
+      format,
+      ...(window ? ["--token-limit", "1000"] : []),
+    ]);
     if (output === undefined) throw new Error("Missing output owner");
     await withCliEvidencePublication(async () => {
       recordCliEvidencePublication(receipt);
@@ -223,11 +220,7 @@ describe("CLI formatting recovery outcomes", () => {
     const cause = new RangeError("Invalid string length");
     const output = createCliResultOutput(
       parseCliOutputArguments([]),
-      new Writable({
-        write(_chunk, _encoding, callback) {
-          callback(cause);
-        },
-      }),
+      failingDestination(cause),
     );
     await expect(
       output?.write(formattingFailureValue(cause), metadata),
@@ -241,11 +234,7 @@ describe("CLI formatting recovery outcomes", () => {
     const cause = new RangeError("Invalid string length");
     const output = createCliResultOutput(
       parseCliOutputArguments(["--json"]),
-      new Writable({
-        write(_chunk, _encoding, callback) {
-          callback(cause);
-        },
-      }),
+      failingDestination(cause),
     );
     await expect(
       output?.write({ result: "completed" }, { ...metadata }),
