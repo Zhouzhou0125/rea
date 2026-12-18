@@ -9,6 +9,13 @@ export const jsonControlEscapeLength = (unit: number): number =>
     ? 2
     : 6;
 
+const JSON_ESCAPE_OR_SURROGATE = /["\\\u0000-\u001f\ud800-\udfff]/;
+
+export const jsonEscapeOrSurrogateIndex = (value: string): number => {
+  const index = value.search(JSON_ESCAPE_OR_SURROGATE);
+  return index === -1 ? value.length : index;
+};
+
 export const jsonStringCharacterByteLength = (
   value: string,
   index: number,
@@ -37,8 +44,7 @@ export const jsonStringByteLength = (
   let index = 0;
   let bytes = 2;
   if (value.length >= 1024 && value.length + 2 <= budget) {
-    const prefixEnd =
-      /["\\\u0000-\u001f\ud800-\udfff]/.exec(value)?.index ?? value.length;
+    const prefixEnd = jsonEscapeOrSurrogateIndex(value);
     const prefix =
       prefixEnd === value.length ? value : value.slice(0, prefixEnd);
     const prefixBytes = Buffer.byteLength(prefix, "utf8") + 2;
@@ -52,11 +58,11 @@ export const jsonStringByteLength = (
     const remaining = budget - bytes;
     if (!(end - index <= remaining)) break;
     const part = value.slice(index, end);
-    if (/[\u0000-\u001f]/.test(part)) break;
     const escaped = Buffer.byteLength(JSON.stringify(part), "utf8") - 2;
     if (escaped > remaining) break;
     bytes += escaped;
     index = end;
+    if (escaped >= 2 * part.length && /[\u0000-\u001f]/.test(part)) break;
   }
   for (; index < value.length && bytes <= budget; index++) {
     const charBytes = jsonStringCharacterByteLength(value, index);
