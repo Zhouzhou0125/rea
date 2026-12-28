@@ -49,10 +49,14 @@ const expectNoTimingHistory = (root: string) =>
 const executeTimingReport = async (
   root: string,
   environment: NodeJS.ProcessEnv = {},
+  [program, ...args]: [string, ...string[]] = [
+    process.execPath,
+    fileURLToPath(script),
+  ],
 ) => {
   const summary = join(root, "summary.md");
   await writeFile(summary, "");
-  const output = await execute(process.execPath, [fileURLToPath(script)], {
+  const output = await execute(program, args, {
     cwd: root,
     env: {
       ...process.env,
@@ -84,10 +88,13 @@ const workflow = async () =>
       jobs: z.object({
         test: z.object({
           steps: stepsSchema,
-          env: z.object({ SHARD_RESULT: z.string() }),
+          env: z.object({ SHARD_RESULT: z.string(), REPORT_READY: z.string() }),
         }),
         "test-source": z.object({ steps: stepsSchema }),
-        "test-shard": z.object({ steps: stepsSchema }),
+        "test-shard": z.object({
+          steps: stepsSchema,
+          outputs: z.object({ reported: z.string() }),
+        }),
         build: z.object({ steps: stepsSchema }),
         docs: z.object({ steps: stepsSchema }),
         python: pythonProducerJob,
@@ -245,6 +252,149 @@ it("applies default success to step conditions without changing environment valu
   expect(stepConditionValue("failure()", failed)).toBe(true);
   expect(stepConditionValue("always()", failed)).toBe(true);
   expect(stepConditionValue("true", { success: () => true })).toBe(true);
+});
+
+it("merges one passing ARM64 shard locally when no Windows report is needed", async () => {
+  const { "test-shard": shard, test } = await workflow();
+  const merge = shard.steps.find((step) =>
+    step.run?.includes("--merge-reports"),
+  );
+  const fast = test.steps.find((step) => step.run?.includes("--merge-reports"));
+  expect(merge?.run).toBe(fast?.run);
+  expect(merge?.env).toEqual(fast?.env);
+  const report = shard.steps.find(isTestReport);
+  expect(report?.env).toMatchObject({
+    CI_VERIFY_TEST_INVENTORY: "true",
+    CI_TEST_SELECTION: "${{ needs.changes.outputs.test_selection }}",
+    CI_APPLE_SELECTED: test.steps.find(isTestReport)?.env?.CI_APPLE_SELECTED,
+  });
+  const upload = shard.steps.find((step) => step.with?.name === "test-results");
+  for (const [outcome, slot, count, arch, windows, shadow, eligible] of [
+    ["success", "1/1", 1, "ARM64", "false", "", true],
+    ["failure", "1/1", 1, "ARM64", "false", "", false],
+    ["skipped", "1/1", 1, "ARM64", "false", "", false],
+    ["success", "1/2", 2, "ARM64", "false", "", false],
+    ["success", "1/1", 2, "ARM64", "false", "", false],
+    ["success", "1/1", 1, "X64", "false", "", false],
+    ["success", "1/1", 1, "ARM64", "true", "", false],
+    ["success", "1/1", 1, "ARM64", "", "", false],
+    ["success", "1/1", 1, "ARM64", "false", "123", false],
+  ] as const) {
+    expect(
+      stepConditionValue(merge?.if, {
+        steps: { selected: { outcome } },
+        matrix: { shard: slot },
+        strategy: { "job-total": count },
+        runner: { arch },
+        needs: {
+          build: { outputs: { windows_curated: windows } },
+          changes: { outputs: { test_shadow_id: shadow } },
+        },
+      }),
+    ).toBe(eligible);
+  }
+  for (const [merged, verified] of [
+    ["success", "success"],
+    ["success", "failure"],
+    ["failure", "skipped"],
+    ["skipped", "skipped"],
+  ] as const) {
+    const steps = {
+      single_merge: { outcome: merged },
+      single_inventory: { outcome: verified },
+    };
+    expect(stepConditionValue(report?.if, { steps })).toBe(
+      merged === "success",
+    );
+    expect(stepConditionValue(upload?.if, { steps })).toBe(
+      verified === "success",
+    );
+  }
+});
+
+it("requires nonempty JUnit and JSON files before publishing a single shard", async () => {
+  const step = (await workflow())["test-shard"].steps.find(isTestReport);
+  const command = z.string().parse(step?.run);
+  const root = await createTestTempDirectory("rea-ci-single-report-");
+  const directory = join(root, "scripts/ci");
+  await mkdir(directory, { recursive: true });
+  await writeFile(
+    join(directory, "test-report.mjs"),
+    `import ${JSON.stringify(script.href)};\n`,
+  );
+  const name = "tests/selected.test.ts";
+  await writeTimingReport(root, {
+    version: 1,
+    success: true,
+    files: [{ name, durationMs: 1, state: "passed" }],
+  });
+  const check = () =>
+    executeTimingReport(
+      root,
+      {
+        CI_VERIFY_TEST_INVENTORY: "true",
+        CI_TEST_SELECTION: JSON.stringify({
+          version: 3,
+          mode: "selected",
+          reason: "Changed test",
+          files: [name],
+          shards: 1,
+        }),
+      },
+      ["bash", "-e", "-c", command],
+    );
+  const reports = [
+    [join(root, "test-results.xml"), "<testsuites/>"],
+    [join(root, "test-results.json"), "{}"],
+  ] as const;
+  for (const [path, content] of reports) await writeFile(path, content);
+  await expect(check()).resolves.toMatchObject({ stderr: "" });
+  for (const [path, content] of reports) {
+    await rm(path);
+    await expect(check(), path).rejects.toMatchObject({ code: 1, stderr: "" });
+    await writeFile(path, "");
+    await expect(check(), path).rejects.toMatchObject({ code: 1, stderr: "" });
+    await writeFile(path, content);
+  }
+  await writeTimingReport(root, { version: 1, success: true, files: [] });
+  await expect(check()).rejects.toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining("No portable test modules were reported"),
+  });
+});
+
+it("requires a published report and a passing shard before skipping report setup", async () => {
+  const { "test-shard": shard, test } = await workflow();
+  const setup = test.steps.filter(
+    (step) =>
+      step.uses?.startsWith("actions/checkout@") ||
+      step.uses?.startsWith("actions/setup-node@") ||
+      step.uses === "./.github/actions/npm-cache" ||
+      step.run === "npm ci" ||
+      step.with?.pattern === "vitest-report-*" ||
+      step.run?.includes("--merge-reports"),
+  );
+  expect(setup).toHaveLength(6);
+  for (const [result, outcome, id, reuse] of [
+    ["success", "success", "123", true],
+    ["success", "success", "", false],
+    ["success", "skipped", "", false],
+    ["failure", "success", "123", false],
+    ["failure", "failure", "", false],
+  ] as const) {
+    const reported = conditionValue(shard.outputs.reported, {
+      steps: { single_results: { outcome, outputs: { "artifact-id": id } } },
+    });
+    const needs = {
+      changes: { outputs: { code: "true", tier: "fast" } },
+      "test-shard": { result, outputs: { reported: String(reported) } },
+    };
+    const env = { REPORT_READY: needsValue(test.env.REPORT_READY, needs) };
+    for (const step of setup)
+      expect(
+        stepConditionValue(step.if, { needs, env, cancelled: () => false }),
+      ).toBe(!reuse);
+  }
 });
 
 it("limits the portable checkout to install, report and test inventory inputs", async () => {
@@ -1184,12 +1334,22 @@ const readPackageScripts = async () =>
 it("keeps CI scripts launched by node --run free of npm lifecycle hooks", async () => {
   const scripts = await readPackageScripts();
   for (const command of [
+    "build:cached",
+    "check:ci:deep:tasks",
+    "check:ci:fast:tasks",
+    "knip:production",
     "lint:comments",
+    "lint:typed",
     "test:ci:merge",
     "test:ci:shard:run",
     "test:fast",
+    "test:focused",
     "test:prepare",
+    "test:python",
+    "verify:mutation-targets",
     "verify:package",
+    "verify:test-discovery",
+    "verify:windows-native:artifact",
   ]) {
     expect(scripts[command]).toBeTruthy();
     expect(scripts[`pre${command}`]).toBeUndefined();
@@ -1234,10 +1394,16 @@ it("runs the existing onboarding and Python producer guards from their selected 
   expect(scripts["check:ci:deep"]).toBe(
     "npm run verify:architecture-guards && npm run check:ci:deep:job",
   );
-  expect(scripts["check:ci:deep:job"]).not.toContain("architecture-guards");
-  expect(scripts["check:ci:deep:job"]).toContain("npm run test:python");
+  expect(scripts["check:ci:deep:job"]?.split(" && ")).toEqual([
+    "node --run verify:mutation-targets",
+    "node scripts/run-exclusive.mjs artifacts node --run check:ci:deep:tasks",
+    "node --run verify:test-discovery",
+    "node --run test:python",
+    "node --run knip:production",
+    "node --run lint:typed",
+  ]);
   expect(scripts["check:ci:fast"]).toBe(
-    "node scripts/run-exclusive.mjs artifacts npm run check:ci:fast:tasks",
+    "node scripts/run-exclusive.mjs artifacts node --run check:ci:fast:tasks",
   );
   expect(scripts["check:ci:fast:tasks"]).toBe(
     "node scripts/run-turbo.mjs run typecheck lint format:check",
@@ -1248,7 +1414,7 @@ it("runs the existing onboarding and Python producer guards from their selected 
   );
   const install = jobs.python.steps.findIndex((step) => step.run === "npm ci");
   const prepare = jobs.python.steps.findIndex(
-    (step) => step.run === "npm run test:prepare",
+    (step) => step.run === "node --run test:prepare",
   );
   const suite = jobs.python.steps.findIndex(
     (step) => step.run === "npm run test:python",
@@ -1504,7 +1670,7 @@ it("preserves Vitest JUnit diagnostics across buffered writes", async () => {
       skip();
     });
     it("failure <&>", () => {
-      console.log("界".repeat(70000));
+      console.log("界abc".repeat(70_000));
       console.error("captured stderr");
       throw new Error("fixture failure");
     });
@@ -1533,6 +1699,7 @@ it("preserves Vitest JUnit diagnostics across buffered writes", async () => {
       '$1"',
     );
   const reference = await xml("reference.xml");
+  expect(reference.length).toBeGreaterThan(256 * 1024);
   for (const diagnostic of [
     "plain pass",
     "nested &gt; child",
@@ -1554,7 +1721,7 @@ it("preserves Vitest JUnit diagnostics across buffered writes", async () => {
     "<skipped/>",
     "fixture failure",
     "captured stderr",
-    "界".repeat(70000),
+    "界abc".repeat(70_000),
     "unhandled fixture rejection",
   ])
     expect(reference).toContain(diagnostic);
@@ -2040,6 +2207,12 @@ it("packs branch hit pairs without changing mixed rows", async () => {
     4: [24, 27],
   };
   expect(totals).toEqual(Array(3).fill(expected));
+  for (const invalid of [null, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const malformed = withRows([0, 4, [2], 3, 0, [5, 6, invalid], 8, 9]);
+    await expect(
+      provider.mergeReports([single, single, malformed]),
+    ).rejects.toThrow("Invalid coverage counters");
+  }
   for (const invalid of [[1], [2, [3]], [null, 4], [5, 1.5]])
     await expect(provider.mergeReports([withRows(invalid)])).rejects.toThrow(
       "Invalid coverage counters",
@@ -2508,7 +2681,7 @@ it("merges coverage from complementary CI shards and enforces global thresholds"
     "export const sign = x => x > 0 ? 1 : -1;",
   );
   await mkdir(join(root, "nested"));
-  const unusedName = "unused".repeat(24_000);
+  const unusedName = "unused".repeat(48_000);
   await writeFile(
     join(root, "nested/unused.js"),
     `export function ${unusedName}() { return "東京🚀"; }`,
@@ -2555,6 +2728,7 @@ it("merges coverage from complementary CI shards and enforces global thresholds"
     "--coverage.thresholds.branches=100",
   ]);
   const info = await readFile(join(root, "coverage/lcov.info"), "utf8");
+  expect(info.length).toBeGreaterThan(256 * 1024);
   expect(info).toContain("SF:logic.js");
   expect(info).toContain("SF:" + join("nested", "unused.js"));
   expect(info).toContain(unusedName);
@@ -2586,7 +2760,7 @@ it("merges coverage from complementary CI shards and enforces global thresholds"
     );
   };
   const page = await readPage("nested/unused.js.html");
-  expect(page.length).toBeGreaterThan(64 * 1024);
+  expect(page.length).toBeGreaterThan(256 * 1024);
   expect(page).toContain("東京🚀");
   const index = await readPage("index.html");
   expect(index).toContain("logic.js");
@@ -2594,7 +2768,9 @@ it("merges coverage from complementary CI shards and enforces global thresholds"
   await expect(
     run([
       ...merge,
+      "--coverage.reporter=text",
       `--coverage.reporter=${coverageFiles}`,
+      "--coverage.reporter=text-summary",
       "--coverage.thresholds.functions=100",
     ]),
   ).rejects.toMatchObject({

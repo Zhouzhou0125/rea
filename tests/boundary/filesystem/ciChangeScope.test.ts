@@ -33,7 +33,10 @@ import {
   workflowGit as git,
   workflowFixtureEnvironment,
 } from "../../support/workflowGit.js";
-import { packageScriptNames } from "../../support/workflowSteps.js";
+import {
+  packageScriptNames,
+  packageVerificationCommand,
+} from "../../support/workflowSteps.js";
 
 async function commit(directory: string) {
   await git(directory, ["add", "."]);
@@ -202,7 +205,7 @@ it("keeps line breaks in changed paths out of the selected-lanes summary", async
   );
 });
 
-it("prepares the parser only for regular TypeScript files losing lines", async () => {
+it("checks paths before reading blobs for TypeScript line deletions", async () => {
   const { directory } = await fixture();
   const paths = ["src/provider.ts"];
   const base = await change(directory, paths, "// prose\nexport {};\n");
@@ -218,7 +221,7 @@ it("prepares the parser only for regular TypeScript files losing lines", async (
   const prepare = async (sha: string) => {
     const output = join(directory, ".git", "comment-output");
     await writeFile(output, "");
-    await execFileAsync(
+    const { stderr } = await execFileAsync(
       "bash",
       [
         "-eo",
@@ -236,6 +239,7 @@ it("prepares the parser only for regular TypeScript files losing lines", async (
         }),
       },
     );
+    expect(stderr).toBe("");
     return (await readFile(output, "utf8")).trim();
   };
   expect(await prepare(head)).toBe(`merge=${head}`);
@@ -247,6 +251,15 @@ it("prepares the parser only for regular TypeScript files losing lines", async (
   ).toBe("");
   await rm(join(directory, "src/provider.ts"));
   expect(await prepare(await commit(directory))).toBe("");
+
+  await git(directory, ["read-tree", head]);
+  await git(directory, [
+    "update-index",
+    "--cacheinfo",
+    `100644,${"a".repeat(40)},README.md`,
+  ]);
+  const mixed = await git(directory, ["write-tree", "--missing-ok"]);
+  expect(await prepare(mixed)).toBe("");
 });
 
 it("keeps static validation but omits runtime work for verified prose deletions on fast PRs", async () => {
@@ -640,6 +653,7 @@ it.each([
 const fixtureLifecycleLanes = {
   apple: true,
   binary_layout: true,
+  browser: true,
   evm: true,
   apk_signature: true,
   javascript_recovery: true,
@@ -692,14 +706,26 @@ it.each([
     "scripts/lib/verifier-cleanup.mjs",
     {
       ...fixtureLifecycleLanes,
-      browser: true,
       web_runtime: true,
       web_source_map: true,
     },
   ],
   ["scripts/lib/verifier-file-sha256.mjs", { apple: true }],
   ["scripts/lib/verifier-fixture.mjs", fixtureLifecycleLanes],
-  ["scripts/lib/fixture-download.mjs", { apple: false }],
+  ["scripts/lib/fixture-download.mjs", { apple: false, browser: false }],
+  ["tests/conformance/interface-builder/Main.xib", { apple: true }],
+  ["tests/conformance/interface-builder/fixture.c", { apple: true }],
+  ["tests/conformance/native/Assets.xcassets/Contents.json", { apple: true }],
+  [
+    "tests/conformance/native/Assets.xcassets/FixtureColor.colorset/Contents.json",
+    { apple: true },
+  ],
+  ["tests/conformance/native/dispatch.m", { apple: true }],
+  ["tests/conformance/native/dispatch.swift", { apple: true }],
+  ["tests/conformance/native/keyed-archive.swift", { apple: true }],
+  ["tests/conformance/native/keyed-archive-integers.swift", { apple: true }],
+  ["tests/conformance/native/keyed-archive-uid-root.swift", { apple: true }],
+  ["tests/conformance/native/keyed-archive-hierarchy.swift", { apple: false }],
 ])(
   "routes hosted artifact and fixture verifiers for %s",
   async (path, expected) => {
@@ -975,6 +1001,8 @@ it.each([
   const head = await change(directory, [path], "updated fixture");
   expect(await runPlanScript(directory, base, head)).toMatchObject({
     package: false,
+    packet_capture: !windows,
+    signal_recording: false,
     windowsTestFiles: windows ? suites : [],
     ...(windows ? { testSelection: { mode: "selected", files: suites } } : {}),
   });
@@ -983,6 +1011,20 @@ it.each([
       confirmed: { mode: "selected", files: suites, shards: 1 },
     });
 });
+
+it.each([
+  ["inspectConfiguredPcapStubs.ts", true],
+  ["offlineHttpCapture.ts", true],
+  ["README.md", false],
+])(
+  "routes packet capture fixture %s to hosted verification",
+  async (file, selected) => {
+    expect(await classifyPaths([`tests/fixtures/pcap/${file}`])).toMatchObject({
+      packet_capture: selected,
+      signal_recording: false,
+    });
+  },
+);
 
 const windowsOnlyTest =
   'it.skipIf(process.platform !== "win32")("runs on Windows", () => {});\n';
@@ -1201,12 +1243,37 @@ it("traces an exact template import alongside an unrelated changed test", async 
 
 it.for([
   [
+    "src/application/binaryDiagnostics/ElfDebugLinkService.ts",
+    ["tests/acceptance/elfDebugLinkCli.test.ts"],
+  ],
+  [
     "src/domain/il2cpp/il2cppMetadata.ts",
     ["tests/boundary/cli/artifactInputLimits.test.ts"],
   ],
   [
     "src/il2cpp/Il2cppMetadataProvider.ts",
     ["tests/boundary/cli/artifactInputLimits.test.ts"],
+  ],
+  [
+    "src/artifacts/ArArtifactReader.ts",
+    [
+      "tests/acceptance/arArchiveExtraction.test.ts",
+      "tests/boundary/filesystem/arArchiveExtraction.test.ts",
+    ],
+  ],
+  [
+    "src/vsix/VsixPackageParser.ts",
+    [
+      "tests/acceptance/vsixPackageCli.test.ts",
+      "tests/boundary/mcp/vsixPackageMcp.test.ts",
+    ],
+  ],
+  [
+    "src/artifacts/tar/TarArtifactReader.ts",
+    [
+      "tests/acceptance/tarArchiveCli.test.ts",
+      "tests/boundary/mcp/tarArchiveMcp.test.ts",
+    ],
   ],
   [
     "src/domain/zipPackageFormat.ts",
@@ -1224,12 +1291,20 @@ it.for([
     ["tests/boundary/filesystem/zipDetection.test.ts"],
   ],
   [
+    "src/artifacts/KubernetesAuditLogArtifactReader.ts",
+    ["tests/acceptance/kubernetesAuditLogCli.test.ts"],
+  ],
+  [
     "src/domain/firmware/devicetreeParser.ts",
     ["tests/acceptance/devicetreeCli.test.ts"],
   ],
   [
     "src/native/debugMap/DelphiMapParser.ts",
     ["tests/acceptance/delphiMapCliMcp.test.ts"],
+  ],
+  [
+    "src/application/wasm/WasmInterfaceComparisonService.ts",
+    ["tests/acceptance/wasmInterfaceComparison.test.ts"],
   ],
 ] as const)(
   "keeps explicit runtime consumers selected when %s changes",
@@ -1965,7 +2040,7 @@ it("retains native Inspector verification on every documented package host", asy
   const inspector = "node scripts/verify/inspector/runtime-observation.mjs";
   const packageSteps = workflow.jobs["package-e2e"].steps;
   const verifyPackage = packageSteps.findIndex(
-    ({ run }) => run === "node --run verify:package",
+    ({ run }) => run === packageVerificationCommand,
   );
   expect(verifyPackage).toBeGreaterThanOrEqual(0);
   expect(packageSteps[verifyPackage]?.if).toBeUndefined();
@@ -1987,7 +2062,7 @@ it("retains native Inspector verification on every documented package host", asy
   });
   const windowsSteps = workflow.jobs["windows-curated"].steps;
   const windowsBuild = windowsSteps.findIndex(
-    (step) => step.run === "npm run build:cached",
+    (step) => step.run === "node --run build:cached",
   );
   expect(windowsBuild).toBeGreaterThanOrEqual(0);
   expect(windowsSteps[windowsBuild]?.if).toBe("matrix.suite != 'typecheck'");
@@ -2027,6 +2102,7 @@ it.each([
   ),
   ...scopeCases(
     { runtime: true, android_cli_mcp: true, android_metadata: false },
+    "src/platform/HostPlatform.ts",
     "scripts/lib/verifier-source-loader.mjs",
     "scripts/lib/verify-commands.mjs",
     "scripts/lib/verifier-command-owner.mts",
@@ -2117,6 +2193,16 @@ it.each([
     "tests/module/example.test.ts",
     { code: true, runtime: false, browser: false, package: false },
   ],
+  ...scopeCases(
+    { code: true, runtime: true, sqlite: true },
+    "src/domain/sqliteFormat.ts",
+    "src/filesystem/OwnedRegularFile.ts",
+    "src/filesystem/readFileHandleRange.ts",
+  ),
+  [
+    "src/domain/zipPackageFormat.ts",
+    { code: true, runtime: true, sqlite: false },
+  ],
   [
     "tests/fixtures/sqlite/database.ts",
     { code: true, sqlite: true, runtime: false },
@@ -2175,6 +2261,7 @@ it.each([
   ],
   ...scopeCases(
     { code: true, go_binary: true },
+    "src/domain/binaryContainer.ts",
     "src/domain/native/elfImage.ts",
     "src/domain/native/peImage.ts",
     "src/domain/apple/machoImage.ts",
@@ -2396,6 +2483,14 @@ it.each([
     "scripts/verify-real-ghidra.mjs",
     { code: true, runtime: false, package: false, apple: false, evm: false },
   ],
+  ...scopeCases(
+    { ghidra_bridge: true },
+    "tests/conformance/ghidra/fixture-toolchain.mjs",
+    "tests/conformance/ghidra/arm-fixture.mjs",
+    "scripts/lib/verifier-command-interruption.mjs",
+  ),
+  ["tests/conformance/ghidra/ppc-fixture.mjs", { ghidra_bridge: false }],
+  ["scripts/lib/package-command-owner.mts", { ghidra_bridge: false }],
   [
     "scripts/verify-real-ghidra-xtensa.mjs",
     { code: true, ghidra_bridge: true, runtime: false, package: false },
@@ -2588,6 +2683,10 @@ it.each([
     "src/application/javascript/JavaScriptApplicationService.ts",
     "src/application/javascript/JavaScriptArtifactAnalysis.ts",
     "src/application/javascript/JavaScriptArtifactReconstruction.ts",
+    "src/composition/javascriptAnalysisWorkerProcess.ts",
+    "src/composition/javascriptSourceAnalysis.ts",
+    "src/javascript/analysis/JavaScriptSourceAnalysis.ts",
+    "src/javascript/analysis/JavaScriptAnalysisWorkerServer.ts",
     "src/server/javascriptRecoveryToolBindings.ts",
     "src/cli/javascriptRecoveryCommands.ts",
   ),
@@ -2699,9 +2798,19 @@ it.each([
     },
     "src/browser/CdpBrowserProvider.ts",
     "src/browser/CdpConnection.ts",
+    "src/browser/CdpEndpoint.ts",
     "src/browser/CdpProviderOperations.ts",
     "src/domain/browserObservation.ts",
   ),
+  [
+    "src/contracts/browserToolContracts.ts",
+    {
+      browser: true,
+      web_runtime: false,
+      web_source_map: true,
+      web_network: false,
+    },
+  ],
   ...scopeCases(
     { web_source_map: true, web_runtime: false, web_network: false },
     "src/domain/decodedSourceMap.ts",
@@ -3097,8 +3206,7 @@ it.each([
     "scripts/lib/verifier-cleanup.mjs",
     { code: true, readiness: true, runtime: true, package: true },
   ],
-  [
-    "scripts/lib/owned-mcp-stdio.mjs",
+  ...scopeCases(
     {
       code: true,
       runtime: true,
@@ -3115,12 +3223,15 @@ it.each([
       web_network: true,
       ghidra_bridge: true,
       go_binary: true,
+      android_cli_mcp: true,
       android_metadata: false,
       agentenv: false,
       web_runtime: true,
       web_source_map: false,
     },
-  ],
+    "scripts/lib/owned-mcp-stdio.mjs",
+    "src/process/OwnedMcpStdioTransport.ts",
+  ),
   [
     "tests/conformance/readiness/report/reconstructionReadiness.test.ts",
     { code: true, readiness: false, runtime: false, package: false },
@@ -3244,7 +3355,9 @@ it("selects the JVM source workflow when its shared verification inputs change",
   expect(
     [
       ".github/actions/windows-cross-compiler/action.yml",
+      "scripts/rea.mjs",
       "scripts/lib/owned-mcp-stdio.mjs",
+      "src/process/OwnedMcpStdioTransport.ts",
       "scripts/lib/mcp-verifier-results.mjs",
       "scripts/lib/complete-evidence.mjs",
       "scripts/lib/verifier-cleanup.mjs",
@@ -3286,6 +3399,9 @@ it.each([
   ["src/cli/artifactCommands.ts", true],
   ["src/contracts/artifactToolContracts.ts", true],
   ["src/artifacts/JvmMemberReader.ts", true],
+  ["src/domain/desktop/zipArchive.fixture.ts", true],
+  ["tests/fixtures/jvm/Probe.java", true],
+  ["tests/fixtures/jvm/ArchiveFixture.java", false],
   [".github/workflows/real-jvm-class-identity.yml", true],
   ["src/cli/artifactComparisonCommand.ts", false],
 ] as const)(
