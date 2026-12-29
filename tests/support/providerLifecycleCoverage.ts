@@ -162,8 +162,8 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       cleanup: covered(
         test(
-          "src/adb/AdbProvider.test.ts",
-          "retains failed snapshot cleanup with completed push Evidence until close retries",
+          "tests/boundary/providers/adb/adbInputSnapshotOwnership.test.ts",
+          "retains failed snapshot cleanup ownership and retries it on close",
         ),
         test(
           "tests/boundary/providers/adb/adbServerLifetime.test.ts",
@@ -176,8 +176,8 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       retry: covered(
         test(
-          "src/adb/AdbProvider.test.ts",
-          "retains failed snapshot cleanup with completed push Evidence until close retries",
+          "tests/boundary/providers/adb/adbInputSnapshotOwnership.test.ts",
+          "retains failed snapshot cleanup ownership and retries it on close",
         ),
       ),
     },
@@ -565,13 +565,13 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       launch: covered(
         test(
           "tests/boundary/providers/GdbSessionManagerCoverage.test.ts",
-          "retains ownership when GDB startup fails before its prompt and stop is incomplete",
+          "keeps the stop code on a startup stream failure whose cleanup is incomplete",
         ),
       ),
       handshake: covered(
         test(
           "tests/boundary/providers/GdbSessionManagerCoverage.test.ts",
-          "returns startup timeout when the MI prompt never arrives",
+          "retains startup timeout without partial evidence when cleanup is uncertain",
         ),
         test(
           "tests/boundary/providers/GdbSessionManagerCoverage.test.ts",
@@ -974,7 +974,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
         ),
         test(
           "src/native/NativeWindowsUiHelperRuntime.test.ts",
-          "cancels an in-flight Windows UI session and preserves the caller abort reason",
+          "stops waiting on abort and preserves the caller reason when the worker %s",
         ),
       ),
       cleanup: covered(
@@ -2276,7 +2276,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       launch: covered(
         test(
           "tests/boundary/providers/RizinDebugSessionCoverage.part2.test.ts",
-          "maps injected spawn errors and startup protocol failure",
+          "refuses to start after %s",
         ),
       ),
       handshake: covered(
